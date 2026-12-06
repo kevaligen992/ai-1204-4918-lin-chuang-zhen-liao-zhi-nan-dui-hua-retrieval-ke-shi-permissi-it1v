@@ -1,0 +1,207 @@
+{
+  "policy_kind": "conflict_dose_adjudication",
+  "policy_version": "2026.12.06-r1",
+  "policy_sequence": 1,
+  "description": "同病症多条款给出不同剂量口径时的系统裁决口径（M8）：不做一律拒答，并列呈现全部有效冲突条款，按本版本确定性优先级序给出主推并逐字对齐引文偏移；实质维度不可区分时窄口径升级高年资医师。",
+  "calibration": {
+    "dose_value_tolerance_mg_per_day": 0.01,
+    "calibrated_prob_margin": 0.05,
+    "min_calibrated_prob": 0.56,
+    "max_excerpt_chars": 180,
+    "max_context_chars": 240,
+    "truncate_at_boundary": true,
+    "protect_dosage_spans": true,
+    "require_exact_offset_alignment": true,
+    "present_all_active_candidates": true,
+    "escalate_when_substantive_tie": true,
+    "always_attach_safety_footer": true,
+    "dose_frequency_daily_multiplier": {
+      "qd": 1,
+      "od": 1,
+      "bid": 2,
+      "twice_daily": 2,
+      "tid": 3,
+      "qid": 4,
+      "q6h": 4,
+      "q8h": 3,
+      "q12h": 2,
+      "q4h": 6
+    }
+  },
+  "precedence_dimensions": [
+    {
+      "key": "authority_rank",
+      "direction": "asc",
+      "weight": 100,
+      "label": "指南/规范权威层级（数值越小越优先）"
+    },
+    {
+      "key": "stratum_specificity",
+      "direction": "desc",
+      "weight": 40,
+      "label": "患者分层（肾功能/年龄/体重）匹配精确性"
+    },
+    {
+      "key": "edition_effective_ordinal",
+      "direction": "desc",
+      "weight": 25,
+      "label": "版本生效时间新近性"
+    },
+    {
+      "key": "calibrated_prob",
+      "direction": "desc",
+      "weight": 20,
+      "label": "M6 温度校准精排置信度"
+    },
+    {
+      "key": "clause_id",
+      "direction": "asc",
+      "weight": 1,
+      "label": "条款ID确定性兜底（不作为临床实质裁决维度）"
+    }
+  ],
+  "substantive_tiebreak_excluded_keys": ["clause_id"],
+  "authority_keyword_tiers": [
+    {
+      "tier": "NATIONAL_GUIDELINE",
+      "rank": 1,
+      "keywords": ["诊疗指南", "临床指南", "指南（", "中华医学会", "国家卫生", "国家级"]
+    },
+    {
+      "tier": "OFFICIAL_PROTOCOL",
+      "rank": 2,
+      "keywords": ["管控规范", "诊疗规范", "管理手册", "处置规范", "管控手册"]
+    },
+    {
+      "tier": "DEPARTMENT_CONSENSUS",
+      "rank": 3,
+      "keywords": ["专家共识", "共识", "剂量核对", "执行共识", "院外执行"]
+    },
+    {
+      "tier": "PHARMACY_PROTOCOL",
+      "rank": 4,
+      "keywords": ["药学", "说明书", "用药核对", "药师", "处方点评"]
+    },
+    {
+      "tier": "AD_HOC",
+      "rank": 9,
+      "keywords": []
+    }
+  ],
+  "authority_tier_overrides": {
+    "GL-CARD-AF-2025-V2": "NATIONAL_GUIDELINE",
+    "GL-CARD-AF-2024-V1": "NATIONAL_GUIDELINE",
+    "GL-CARD-AF-DOSE-2026-V1": "DEPARTMENT_CONSENSUS",
+    "GL-ENDO-T2DM-2025-V2": "NATIONAL_GUIDELINE",
+    "GL-ENDO-T2DM-2024-V1": "NATIONAL_GUIDELINE",
+    "GL-ONCO-CAR-T-2025-V2": "OFFICIAL_PROTOCOL",
+    "GL-ICU-SEPSIS-2025-V2": "OFFICIAL_PROTOCOL"
+  },
+  "drug_canonical_aliases": {
+    "利伐沙班": "rivaroxaban",
+    "rivaroxaban": "rivaroxaban",
+    "xarelto": "rivaroxaban",
+    "阿哌沙班": "apixaban",
+    "apixaban": "apixaban",
+    "达比加群": "dabigatran",
+    "dabigatran": "dabigatran",
+    "华法林": "warfarin",
+    "warfarin": "warfarin",
+    "阿司匹林": "aspirin",
+    "aspirin": "aspirin",
+    "二甲双胍": "metformin",
+    "metformin": "metformin",
+    "恩格列净": "empagliflozin",
+    "empagliflozin": "empagliflozin",
+    "达格列净": "dapagliflozin",
+    "dapagliflozin": "dapagliflozin",
+    "托珠单抗": "tocilizumab",
+    "tocilizumab": "tocilizumab",
+    "地塞米松": "dexamethasone",
+    "dexamethasone": "dexamethasone",
+    "美罗培南": "meropenem",
+    "meropenem": "meropenem",
+    "去甲肾上腺素": "norepinephrine",
+    "norepinephrine": "norepinephrine"
+  },
+  "drug_display_names": {
+    "rivaroxaban": "利伐沙班",
+    "apixaban": "阿哌沙班",
+    "dabigatran": "达比加群",
+    "warfarin": "华法林",
+    "aspirin": "阿司匹林",
+    "metformin": "二甲双胍",
+    "empagliflozin": "恩格列净",
+    "dapagliflozin": "达格列净",
+    "tocilizumab": "托珠单抗",
+    "dexamethasone": "地塞米松",
+    "meropenem": "美罗培南",
+    "norepinephrine": "去甲肾上腺素"
+  },
+  "condition_families": [
+    {
+      "key": "AF",
+      "label": "非瓣膜性心房颤动",
+      "aliases": ["非瓣膜性房颤", "心房颤动", "房颤", "af", "nvaf"]
+    },
+    {
+      "key": "T2DM",
+      "label": "2型糖尿病",
+      "aliases": ["2型糖尿病", "二型糖尿病", "t2dm", "糖尿病"]
+    },
+    {
+      "key": "CRS",
+      "label": "CAR-T相关细胞因子释放综合征",
+      "aliases": ["细胞因子释放综合征", "crs", "car-t", "cart"]
+    },
+    {
+      "key": "ICANS",
+      "label": "CAR-T相关神经毒性(ICANS)",
+      "aliases": ["icans", "神经毒性", "ic ans"]
+    },
+    {
+      "key": "SEPSIS",
+      "label": "脓毒性休克",
+      "aliases": ["脓毒性休克", "脓毒症", "sepsis"]
+    }
+  ],
+  "drug_condition_map": {
+    "rivaroxaban": ["AF"],
+    "apixaban": ["AF"],
+    "dabigatran": ["AF"],
+    "warfarin": ["AF"],
+    "aspirin": ["AF"],
+    "metformin": ["T2DM"],
+    "empagliflozin": ["T2DM"],
+    "dapagliflozin": ["T2DM"],
+    "tocilizumab": ["CRS"],
+    "dexamethasone": ["ICANS", "CRS"],
+    "meropenem": ["SEPSIS"],
+    "norepinephrine": ["SEPSIS"]
+  },
+  "response_caliber": {
+    "mode": "SIDE_BY_SIDE_WITH_RULE_BASED_MAIN",
+    "panel_title": "同病症多条款剂量口径冲突并列核验",
+    "posture_no_conflict": "NO_CONFLICT",
+    "posture_panel_main": "CONFLICT_PANEL_WITH_RULE_BASED_MAIN",
+    "posture_escalate": "CONFLICT_SUBSTANTIVE_TIE_ESCALATE_SENIOR",
+    "decision_main": "MAIN_SELECTED_BY_POLICY",
+    "decision_escalate": "ESCALATE_SENIOR_REVIEW",
+    "resolved_codes": {
+      "authority_rank": "CONFLICT_RESOLVED_BY_AUTHORITY_TIER",
+      "stratum_specificity": "CONFLICT_RESOLVED_BY_STRATUM_MATCH",
+      "edition_effective_ordinal": "CONFLICT_RESOLVED_BY_NEWER_EFFECTIVE_EDITION",
+      "calibrated_prob": "CONFLICT_RESOLVED_BY_CALIBRATED_RERANK",
+      "clause_id": "CONFLICT_RESOLVED_BY_DETERMINISTIC_ORDER"
+    },
+    "conflict_dimension_labels": {
+      "dose_value": "同一患者分层下每日剂量数值不一致",
+      "dose_basis": "给药计量基准不一致（固定剂量 vs 体重剂量）",
+      "frequency": "给药频次口径不一致",
+      "route": "给药途径口径不一致",
+      "adjustment_rule": "剂量调整/禁忌规则相互矛盾"
+    },
+    "safety_footer": "本回执并列呈现全部有效授权冲突条款，引文均为原文逐字切片并标注 [start,end) 偏移，截断片段的偏移与摘录逐字对齐；主推仅由上述版本化裁决口径的确定性优先级序产生，未主推条款不得脱离其分层上下文单独引用。剂量属高风险医嘱，最终执行须由高年资医师结合患者完整病历复核。",
+    "escalation_message": "多条有效授权条款在权威层级、患者分层匹配、版本时效与校准置信度等实质裁决维度上不可区分，系统不强行指定唯一剂量；已并列呈现全部条款与逐字引文，转高年资医师复核。"
+  }
+}

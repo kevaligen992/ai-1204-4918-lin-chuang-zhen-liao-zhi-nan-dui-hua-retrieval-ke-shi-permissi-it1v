@@ -21,6 +21,7 @@
 | 指南版本生效与废止中心 | 管理半开生效窗、隔离重叠版本、执行乐观锁热废止并刷新缓存失效摘要 | `POST /api/editions/revoke` | `src/clinical_rag_guard/edition_revocation_hub/revocation_engine.py` `src/clinical_rag_guard/edition_revocation_hub/contracts.py` `src/clinical_rag_guard/edition_revocation_hub/service.py` | `tests/test_edition_revocation_hub.py` |
 | 跨段落精排与校准拒识 | 拟合温度缩放校准概率、执行 OOD/弱证据拒答并逐句核验活跃引用 | `POST /api/evidence/rerank` | `src/clinical_rag_guard/evidence_cross_reranker/calibrated_reranker.py` `src/clinical_rag_guard/evidence_cross_reranker/contracts.py` `src/clinical_rag_guard/evidence_cross_reranker/service.py` | `tests/test_evidence_cross_reranker.py` |
 | 可溯源证据单审计台账 | 断言零废止零越权泄露、持久化拦截事件至 SQLite WAL 并原子导出 JSON | `GET /api/ledger/receipts` | `src/clinical_rag_guard/clinical_rag_ledger/receipt_auditor.py` `src/clinical_rag_guard/clinical_rag_ledger/contracts.py` `src/clinical_rag_guard/clinical_rag_ledger/service.py` | `tests/test_clinical_rag_ledger.py` |
+| 同病症剂量冲突裁决与版本化口径（M8） | 结构化抽取剂量主张与肾分层，检测同病症多条款剂量冲突；并列逐字引文面板，按磁盘版本化优先级序裁决主推并写清依据，实质平局升级；政策版本库支持注册/激活/回滚与重启复现；问诊单幂等重试 | `POST /api/conflicts/adjudicate` `POST /api/policy/conflict/*` `POST /api/qa/ask`（`consultation_id`） | `src/clinical_rag_guard/conflict_adjudication/` `src/clinical_rag_guard/core/verbatim_quotes.py` | `tests/test_conflict_adjudication.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,6 +37,8 @@
 | 多字节混排与偏移映射保真 | 中英混排、全角数字剂量（`２．５ｍｇ／ｄ`）、组合音标与 Emoji 切分后偏移漂移；直觉处理易导致：先做 NFKC 规范化再取索引，切回原文时字符位置整体错位 | 按字素簇逐字符维护 `norm_to_raw_spans` 映射表，确保每条切分片段与剂量实体 `raw_text[start:end]` 逐字吻合 | `src/clinical_rag_guard/guideline_clause_splitter/offset_segmenter.py:90` | `tests/test_guideline_clause_splitter.py::TestGuidelineClauseSplitter::test_unicode_fullwidth_combining_emoji_offset_alignment` |
 | 多路异构分数融合与位置纠偏 | BM25 与稠密语义分数尺度和分布异构且受历史曝光位置偏置影响；直觉处理易导致：原始分直接相加时某路放大 100 倍即完全垄断排序，新版低曝光条文被埋没 | 采用尺度不变的 RRF 秩融合与有界 IPS 逆倾向曝光纠偏，任意通道正数倍放缩均不改变融合排序 | `src/clinical_rag_guard/clinical_hybrid_search/rrf_fusion_engine.py:193` | `tests/test_clinical_hybrid_search.py::TestClinicalHybridSearch::test_rrf_ranking_is_invariant_under_100x_channel_scaling` |
 | 版本与参数变更缓存自动失效 | 多阶段缓存依赖成环或版本废止/超参变更后静默复用陈旧检索缓存；直觉处理易导致：指南已废止或调整检索参数后仍返回旧缓存中的失效条文 | 内置阶段图 DFS 环检测与 `code_version + edition_digest + acl_digest + config_digest` 复合失效键，上游任一变动即失效旧缓存 | `src/clinical_rag_guard/edition_revocation_hub/revocation_engine.py:146` | `tests/test_edition_revocation_hub.py::TestEditionRevocationHub::test_stage_dag_cycle_detection_and_composite_cache_invalidation` |
+| 同病症多条款剂量口径冲突 | 一律拒答转高年资虽安全但拉低急诊效率；随意选一条又可能断章取义；口径与校准参数若无版本，回滚/重启后同一问句可能漂移 | M8 先按 `(病症族, 药物, 肾分层)` 成组并识别剂量维度，并列全部有效授权条款与逐字偏移引文；按版本化政策全序（权威层级→分层精确性→生效新近→校准置信→条款ID）给主推与中文取舍依据，实质平局才升级；政策文档与校准参数落盘为不可变版本 + active 指针 + 回滚日志，回执固化版本/digest/参数与可复现键 | `src/clinical_rag_guard/conflict_adjudication/adjudicator.py` `src/clinical_rag_guard/conflict_adjudication/policy_store.py` | `tests/test_conflict_adjudication.py` |
+| 长条款截断偏移错位与问诊单重复台账 | 截断字符串却沿用整条偏移会使引文核验锚点错位；客户端重试同一问诊单会因时间戳生成新 receipt_id 而台账重复 | 引文统一由原文边界切片生成并以重切片恒等式核验；台账对 `idempotency_key` 建部分唯一索引，带键回执 ID 由键哈希确定，重试先回放已存回执并校验请求指纹 | `src/clinical_rag_guard/core/verbatim_quotes.py` `src/clinical_rag_guard/clinical_rag_ledger/service.py` | `tests/test_conflict_adjudication.py::TestVerbatimQuoteAlignment`、`TestPolicyVersioningRollbackAndRestart` |
 
 ## 4. 核心不变式与一致性约束
 
@@ -43,6 +46,9 @@
 - 偏移不变量：任意指南切分条文与剂量实体满足 `raw_body[char_start:char_end] == raw_text`。
 - 尺度与数值不变量：BM25 通道放大 100 倍或缩小 0.01 倍时融合排序序列逐项相等；极端 Logits `±380` / `±600` 下 LogSumExp Softmax 相对高精度 `Decimal` 误差 `< 1e-9`。
 - 缓存失效不变量：任意指南废止、ACL 策略更新或检索超参变更均立即改变复合 `cache_key`，禁止陈旧命中。
+- 引文对齐不变量：任何落盘引用/冲突面板引文均满足 `原文[char_start:char_end] == quoted_excerpt`；截断只改变切片端点并按句界/剂量保护边界选取，禁止摘录与偏移长度不一致。
+- 裁决可复现不变量：同一 `(问句, 授权命中证据, 政策版本 digest)` 下冲突组、主推条款、裁决码与 `reproducibility_key` 确定性一致；政策回滚或进程重启后加载同一 active 版本即复现该口径。
+- 问诊单幂等不变量：同一 `consultation_id`（含医师域）的任意次重试只返回首次落盘的同一份回执，`qa_evidence_receipts` 中该幂等键恒为一行，拦截事件不重复追加。
 
 ## 5. 运行边界与非目标范围
 

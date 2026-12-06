@@ -17,7 +17,16 @@ from clinical_rag_guard.clinical_rag_ledger import (
     ClinicalRagLedgerService,
     LedgerPolicyConfig,
 )
-from clinical_rag_guard.core.guideline_wal_db import GuidelineWalDb, load_clinical_policy
+from clinical_rag_guard.conflict_adjudication import (
+    AdjudicationPolicyStore,
+    ConflictAdjudicationService,
+    IdempotencyConflictError,
+)
+from clinical_rag_guard.core.guideline_wal_db import (
+    GuidelineWalDb,
+    canonical_sha256,
+    load_clinical_policy,
+)
 from clinical_rag_guard.dept_acl_prefilter import (
     DeptAclPrefilterService,
     DoctorIdentity,
@@ -59,6 +68,8 @@ class ClinicalRagPipeline:
         db_path: str | Path = ":memory:",
         policy_path: str | Path | None = None,
         sample_dir: str | Path | None = None,
+        conflict_policy_dir: str | Path | None = None,
+        conflict_policy_seed: str | Path | None = None,
     ) -> None:
         self.policy = load_clinical_policy(policy_path)
         self.sample_dir = Path(sample_dir) if sample_dir is not None else default_sample_dir()
@@ -94,6 +105,17 @@ class ClinicalRagPipeline:
             self.db,
             policy=LedgerPolicyConfig.from_dict(self.policy.get("ledger")),
         )
+        # M8 versioned conflict adjudication caliber + calibration store.
+        resolved_policy_dir = conflict_policy_dir
+        if resolved_policy_dir is None and not os.environ.get("CLINICAL_RAG_CONFLICT_POLICY_DIR"):
+            db_path_text = str(db_path)
+            if db_path_text != ":memory:":
+                resolved_policy_dir = Path(db_path_text).expanduser().parent / "conflict_policy"
+        self.conflict_policy_store = AdjudicationPolicyStore(
+            base_dir=resolved_policy_dir,
+            seed_path=conflict_policy_seed,
+        )
+        self.conflict_adjudicator = ConflictAdjudicationService(policy_store=self.conflict_policy_store)
         self._bootstrapped = False
 
     def bootstrap_sample_corpus(self, *, force: bool = False) -> dict[str, Any]:
@@ -143,6 +165,60 @@ class ClinicalRagPipeline:
             clauses.extend(report.clauses)
         return self.hybrid_search.index_clauses(clauses)
 
+    @staticmethod
+    def consultation_fingerprint(
+        *,
+        doctor: DoctorIdentity,
+        turns: list[DialogueTurn],
+        query_timestamp: str,
+        session_id: str,
+    ) -> str:
+        """Canonical fingerprint of one consultation form payload (retry mismatch guard)."""
+        return canonical_sha256(
+            {
+                "session_id": session_id,
+                "doctor_id": doctor.doctor_id,
+                "department": doctor.department,
+                "rank": doctor.rank,
+                "granted_clearances": list(doctor.granted_clearances),
+                "query_timestamp": query_timestamp,
+                "turns": [{"turn_id": t.turn_id, "speaker": t.speaker, "text": t.text} for t in turns],
+            }
+        )
+
+    @staticmethod
+    def build_idempotency_key(doctor: DoctorIdentity, consultation_id: str | None, idempotency_key: str | None) -> str | None:
+        """Scope a client-supplied form id to the doctor so form ids cannot collide across users."""
+        if idempotency_key:
+            return str(idempotency_key)
+        if consultation_id:
+            return f"{doctor.doctor_id}::{consultation_id}"
+        return None
+
+    @staticmethod
+    def compose_adjudication_text(turns: list[DialogueTurn], resolved: Any) -> str:
+        """Full dialogue text for conflict detection (carries patient strata from history)."""
+        joined = " ".join(str(t.text) for t in turns if getattr(t, "text", ""))
+        return joined or getattr(resolved, "rewritten_query", "")
+
+    def adjudicate_query(
+        self,
+        *,
+        resolved: Any,
+        search_resp: Any,
+        answer_bundle: Any,
+        query_text: str | None = None,
+    ) -> Any:
+        """Run M8 conflict adjudication over the authorized active search hits."""
+        edition_meta = {ed.edition_id: ed for ed in self.edition_hub.list_editions()}
+        return self.conflict_adjudicator.adjudicate(
+            query_text=query_text or resolved.rewritten_query,
+            hits=search_resp.hits,
+            reranked_items=answer_bundle.ranked_evidence,
+            edition_meta=edition_meta,
+            resolved=resolved,
+        )
+
     def ask_dialogue(
         self,
         *,
@@ -150,8 +226,39 @@ class ClinicalRagPipeline:
         doctor: DoctorIdentity,
         turns: list[DialogueTurn],
         query_timestamp: str = "2026-06-15T12:00:00Z",
+        consultation_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Run full M2 -> M3/M5/M4 -> M6 -> M7 consultation pipeline and return traceable receipt."""
+        """Run full M2 -> M3/M5/M4 -> M6 -> M8 -> M7 pipeline and return traceable receipt.
+
+        A non-empty ``consultation_id``/``idempotency_key`` identifies one consultation
+        form. Retries with the same key return the already-persisted receipt and never
+        append a second ledger row or duplicate interception events.
+        """
+        idem_key = self.build_idempotency_key(doctor, consultation_id, idempotency_key)
+        fingerprint = self.consultation_fingerprint(
+            doctor=doctor,
+            turns=turns,
+            query_timestamp=query_timestamp,
+            session_id=session_id,
+        )
+        if idem_key:
+            existing = self.ledger.get_receipt_by_idempotency_key(idem_key)
+            if existing is not None:
+                stored_fp = str(existing.get("request_fingerprint", "") or "")
+                if stored_fp and stored_fp != fingerprint:
+                    raise IdempotencyConflictError(idem_key, stored_fp, fingerprint)
+                return {
+                    "receipt": existing,
+                    "coref": None,
+                    "search": None,
+                    "rerank": None,
+                    "conflict_adjudication": existing.get("conflict_adjudication"),
+                    "idempotent_replay": True,
+                    "idempotency_key": idem_key,
+                    "ledger_row_count_for_key": self.ledger.count_receipts_by_idempotency_key(idem_key),
+                }
+
         resolved = self.coref.resolve_dialogue(session_id=session_id, turns=turns)
         search_text = self.coref.compose_search_text(resolved)
         snapshot = self.edition_hub.snapshot_at(query_timestamp)
@@ -166,18 +273,46 @@ class ClinicalRagPipeline:
             snapshot=snapshot,
             clinical_domain_signal=resolved.clinical_domain_signal,
         )
+
+        conflict_report = self.adjudicate_query(
+            resolved=resolved,
+            search_resp=search_resp,
+            answer_bundle=answer_bundle,
+            query_text=self.compose_adjudication_text(turns, resolved),
+        )
+
+        # Append the side-by-side conflict ruling to the receipt answer text while
+        # keeping the M6 bundle (and its verified citations) as the citation source.
+        receipt_bundle = answer_bundle
+        if conflict_report.detected and conflict_report.receipt_section:
+            import dataclasses
+
+            receipt_bundle = dataclasses.replace(
+                answer_bundle,
+                answer_text=f"{answer_bundle.answer_text}\n{conflict_report.receipt_section}",
+            )
+
         receipt = self.ledger.record_qa_receipt(
             doctor=doctor,
             resolved_query=resolved,
             search_response=search_resp,
             snapshot=snapshot,
-            answer_bundle=answer_bundle,
+            answer_bundle=receipt_bundle,
+            idempotency_key=idem_key,
+            request_fingerprint=fingerprint if idem_key else None,
+            conflict_report=conflict_report,
         )
         return {
             "receipt": receipt.to_dict(),
             "coref": resolved.to_dict(),
             "search": search_resp.to_dict(),
             "rerank": answer_bundle.to_dict(),
+            "conflict_adjudication": conflict_report.to_dict(),
+            "idempotent_replay": False,
+            "idempotency_key": idem_key,
+            "ledger_row_count_for_key": (
+                self.ledger.count_receipts_by_idempotency_key(idem_key) if idem_key else None
+            ),
         }
 
     def run_demo_suite(self) -> dict[str, Any]:
@@ -378,6 +513,172 @@ class ClinicalRagPipeline:
             "cache_stats": self.hybrid_search.cache_stats(),
         }
 
+    def run_conflict_suite(self) -> dict[str, Any]:
+        """Run M8 conflict-dose adjudication cases plus consultation retry idempotency proof."""
+        boot = self.bootstrap_sample_corpus()
+        cases_path = self.sample_dir / "conflict_adjudication_cases.json"
+        payload = json.loads(cases_path.read_text(encoding="utf-8"))
+        cases = payload.get("cases", [])
+
+        policy = self.conflict_policy_store.load_active()
+        checks: list[dict[str, Any]] = []
+        for case in cases:
+            doctor = DoctorIdentity.from_dict(case["doctor"])
+            turns = [DialogueTurn.from_dict(t, idx) for idx, t in enumerate(case["turns"], 1)]
+            consultation_id = str(case["consultation_id"])
+            first = self.ask_dialogue(
+                session_id=str(case.get("session_id", case["case_id"])),
+                doctor=doctor,
+                turns=turns,
+                query_timestamp=str(case["query_timestamp"]),
+                consultation_id=consultation_id,
+            )
+            first_receipt = first["receipt"]
+            first_report = first["conflict_adjudication"] or {}
+            row_count_after_first = self.ledger.count_receipts_by_idempotency_key(
+                f"{doctor.doctor_id}::{consultation_id}"
+            )
+
+            # Exact retry of the same consultation form: must replay the same receipt.
+            second = self.ask_dialogue(
+                session_id=str(case.get("session_id", case["case_id"])),
+                doctor=doctor,
+                turns=turns,
+                query_timestamp=str(case["query_timestamp"]),
+                consultation_id=consultation_id,
+            )
+            second_receipt = second["receipt"]
+            row_count_after_retry = self.ledger.count_receipts_by_idempotency_key(
+                f"{doctor.doctor_id}::{consultation_id}"
+            )
+
+            # Determinism: re-run adjudication on the same evidence and compare key.
+            resolved = self.coref.resolve_dialogue(
+                session_id=str(case.get("session_id", case["case_id"])), turns=turns
+            )
+            search_text = self.coref.compose_search_text(resolved)
+            snapshot = self.edition_hub.snapshot_at(str(case["query_timestamp"]))
+            search_resp = self.hybrid_search.search(
+                doctor=doctor,
+                query_text=search_text,
+                query_timestamp=str(case["query_timestamp"]),
+            )
+            bundle = self.reranker.rerank_and_answer(
+                query_text=search_text,
+                hits=search_resp.hits,
+                snapshot=snapshot,
+                clinical_domain_signal=resolved.clinical_domain_signal,
+            )
+            replay_report = self.adjudicate_query(
+                resolved=resolved,
+                search_resp=search_resp,
+                answer_bundle=bundle,
+                query_text=self.compose_adjudication_text(turns, resolved),
+            )
+
+            alignment_ok = True
+            alignment_details: list[dict[str, Any]] = []
+            for group in first_report.get("groups", []):
+                for cand in group.get("candidates", []):
+                    quote = cand.get("quote", {})
+                    edition = self.edition_hub.get_edition(cand["edition_id"])
+                    body = edition.body if edition is not None else None
+                    from clinical_rag_guard.core.verbatim_quotes import verify_quote_offsets
+
+                    ok = verify_quote_offsets(
+                        quoted_excerpt=quote.get("quoted_excerpt", ""),
+                        char_start=int(quote.get("char_start", 0)),
+                        char_end=int(quote.get("char_end", 0)),
+                        edition_body=body,
+                    )
+                    alignment_ok = alignment_ok and ok and bool(cand.get("quote_alignment_verified"))
+                    alignment_details.append(
+                        {
+                            "clause_id": cand["clause_id"],
+                            "span": [quote.get("char_start"), quote.get("char_end")],
+                            "verified": ok,
+                            "truncated": bool(quote.get("truncated")),
+                        }
+                    )
+
+            expect = case.get("expect", {})
+            groups = first_report.get("groups", [])
+            selected_group = next((g for g in groups if g.get("selected_edition_id")), None)
+            selected_edition = selected_group["selected_edition_id"] if selected_group else ""
+            selected_section = ""
+            if selected_group:
+                winner_cand = next(
+                    (c for c in selected_group.get("candidates", []) if c.get("is_selected_main")),
+                    None,
+                )
+                selected_section = winner_cand.get("section_tag", "") if winner_cand else ""
+            expectation_met = (
+                (not expect.get("conflict_detected") or first_report.get("detected") is True)
+                and (not expect.get("selected_edition_id") or selected_edition == expect["selected_edition_id"])
+                and (not expect.get("selected_section_tag") or selected_section == expect["selected_section_tag"])
+                and (
+                    not expect.get("opposing_edition_id")
+                    or any(
+                        c.get("edition_id") == expect["opposing_edition_id"]
+                        for g in groups
+                        for c in g.get("candidates", [])
+                    )
+                )
+            )
+            checks.append(
+                {
+                    "case_id": case["case_id"],
+                    "consultation_id": consultation_id,
+                    "receipt_id": first_receipt["receipt_id"],
+                    "retry_receipt_id": second_receipt["receipt_id"],
+                    "retry_is_replay": bool(second.get("idempotent_replay")),
+                    "same_evidence_on_retry": first_receipt["receipt_id"] == second_receipt["receipt_id"],
+                    "ledger_rows_for_form": row_count_after_retry,
+                    "ledger_row_count_after_first": row_count_after_first,
+                    "no_duplicate_ledger_record": row_count_after_first == 1 and row_count_after_retry == 1,
+                    "conflict_detected": first_report.get("detected", False),
+                    "posture": first_report.get("posture"),
+                    "group_count": first_report.get("group_count", 0),
+                    "selected_edition_id": selected_edition,
+                    "selected_section_tag": selected_section,
+                    "expected_selected_edition": expect.get("selected_edition_id", ""),
+                    "selection_matches_expectation": (
+                        not expect.get("selected_edition_id")
+                        or selected_edition == expect["selected_edition_id"]
+                    ),
+                    "expectation_met": expectation_met,
+                    "decision_codes": [g.get("decision_code") for g in groups],
+                    "policy_version": first_report.get("policy_version"),
+                    "policy_digest": first_report.get("policy_digest"),
+                    "reproducibility_key": first_report.get("reproducibility_key"),
+                    "recompute_reproducibility_key": replay_report.reproducibility_key,
+                    "policy_caliber_reproducible": (
+                        first_report.get("reproducibility_key") == replay_report.reproducibility_key
+                        and first_report.get("policy_digest") == replay_report.policy_digest
+                    ),
+                    "quote_alignment_ok": alignment_ok,
+                    "quote_alignment_details": alignment_details,
+                    "zero_leakage_verified": first_receipt["leakage_report"]["passed"],
+                }
+            )
+
+        return {
+            "mode": "conflicts",
+            "bootstrap": boot,
+            "active_policy": {
+                "policy_version": policy.policy_version,
+                "policy_sequence": policy.policy_sequence,
+                "policy_digest": policy.digest,
+                "store_root": str(self.conflict_policy_store.root),
+            },
+            "case_count": len(checks),
+            "all_expectations_met": all(c["expectation_met"] for c in checks),
+            "all_retry_idempotent": all(c["same_evidence_on_retry"] and c["no_duplicate_ledger_record"] for c in checks),
+            "all_quotes_aligned": all(c["quote_alignment_ok"] for c in checks),
+            "all_calibers_reproducible": all(c["policy_caliber_reproducible"] for c in checks),
+            "checks": checks,
+        }
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -389,9 +690,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run normal multi-turn doctor consultation suite")
     sub.add_parser("degraded", help="Run degraded ACL, revocation, OOD, Unicode, and numeric stability suite")
+    sub.add_parser("conflicts", help="Run M8 same-condition dose conflict adjudication and retry idempotency suite")
+
+    policy_p = sub.add_parser("policy", help="Inspect, activate, or rollback versioned conflict adjudication policy")
+    policy_sub = policy_p.add_subparsers(dest="policy_command", required=True)
+    policy_sub.add_parser("list", help="List registered conflict policy versions and active pointer")
+    policy_show = policy_sub.add_parser("show", help="Show the active conflict adjudication policy document")
+    policy_show.add_argument("--version", default="", help="Show a specific registered version")
+    policy_act = policy_sub.add_parser("activate", help="Activate a registered conflict policy version")
+    policy_act.add_argument("--version", required=True)
+    policy_act.add_argument("--reason", default="CLI manual activation")
+    policy_rb = policy_sub.add_parser("rollback", help="Roll back to an earlier conflict policy version")
+    policy_rb.add_argument("--version", default="", help="Target version (default: previous active version)")
+    policy_rb.add_argument("--reason", default="CLI rollback")
 
     ask_p = sub.add_parser("ask", help="Execute a doctor consultation query and emit traceable Q&A receipt")
     ask_p.add_argument("--session-id", default="CLI-SESSION-001")
+    ask_p.add_argument("--consultation-id", default="", help="Stable consultation form id for retry idempotency")
+    ask_p.add_argument("--idempotency-key", default="", help="Explicit idempotency key (overrides consultation-id)")
     ask_p.add_argument("--doctor-id", default="DOC-CARD-102")
     ask_p.add_argument("--department", default="CARDIOLOGY")
     ask_p.add_argument("--rank", default="ATTENDING")
@@ -421,6 +737,34 @@ def main(argv: list[str] | None = None) -> int:
         payload = pipeline.run_demo_suite()
     elif args.command == "degraded":
         payload = pipeline.run_degraded_suite()
+    elif args.command == "conflicts":
+        payload = pipeline.run_conflict_suite()
+    elif args.command == "policy":
+        store = pipeline.conflict_policy_store
+        if args.policy_command == "list":
+            active = store.read_active_pointer()
+            payload = {
+                "mode": "policy-list",
+                "store_root": str(store.root),
+                "active_pointer": active,
+                "versions": [info.to_dict() for info in store.list_versions()],
+                "activation_log": store.activation_log(limit=50),
+            }
+        elif args.policy_command == "show":
+            if args.version:
+                policy = store._read_version(args.version)  # noqa: SLF001 - CLI admin surface
+            else:
+                policy = store.load_active()
+            payload = {"mode": "policy-show", "policy": policy.to_dict()}
+        elif args.policy_command == "activate":
+            policy = store.activate(args.version, reason=args.reason)
+            payload = {"mode": "policy-activate", "policy": policy.to_dict(), "active_pointer": store.read_active_pointer()}
+        elif args.policy_command == "rollback":
+            policy = store.rollback(args.version or None, reason=args.reason)
+            payload = {"mode": "policy-rollback", "policy": policy.to_dict(), "active_pointer": store.read_active_pointer()}
+        else:  # pragma: no cover - argparse required=True guards this
+            parser.error(f"Unknown policy command: {args.policy_command}")
+            return 2
     elif args.command == "ask":
         pipeline.bootstrap_sample_corpus()
         clearances = tuple(c.strip().upper() for c in args.clearances.split(",") if c.strip())
@@ -435,12 +779,19 @@ def main(argv: list[str] | None = None) -> int:
             turns = [DialogueTurn.from_dict(t, idx) for idx, t in enumerate(raw_turns, 1)]
         else:
             turns = [DialogueTurn(turn_id=1, speaker="doctor", text=args.query or "利伐沙班CrCl 38 mL/min怎么减量？")]
-        payload = pipeline.ask_dialogue(
-            session_id=args.session_id,
-            doctor=doctor,
-            turns=turns,
-            query_timestamp=args.timestamp,
-        )
+        try:
+            payload = pipeline.ask_dialogue(
+                session_id=args.session_id,
+                doctor=doctor,
+                turns=turns,
+                query_timestamp=args.timestamp,
+                consultation_id=args.consultation_id or None,
+                idempotency_key=args.idempotency_key or None,
+            )
+        except IdempotencyConflictError as exc:
+            payload = {"error": "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH", "detail": str(exc), "idempotency_key": exc.idempotency_key}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 2
     elif args.command == "revoke":
         pipeline.bootstrap_sample_corpus()
         mut = pipeline.edition_hub.revoke_edition(

@@ -92,6 +92,32 @@ class ClinicalQaReceipt:
     leakage_report: LeakageAssertionReport
     interception_counts: dict[str, int]
     created_at: str
+    idempotency_key: str = ""
+    request_fingerprint: str = ""
+    conflict_policy_version: str = ""
+    conflict_policy_digest: str = ""
+    conflict_adjudication: dict[str, Any] | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ClinicalQaReceipt":
+        """Reconstruct a receipt from a persisted ``receipt_payload_json`` document."""
+        payload = dict(data)
+        leakage_raw = payload.get("leakage_report") or {}
+        leakage = LeakageAssertionReport(
+            zero_revoked_verified=bool(leakage_raw.get("zero_revoked_verified")),
+            zero_unauthorized_verified=bool(leakage_raw.get("zero_unauthorized_verified")),
+            revoked_violations=tuple(leakage_raw.get("revoked_violations", ())),
+            unauthorized_violations=tuple(leakage_raw.get("unauthorized_violations", ())),
+        )
+        known = {field for field in cls.__dataclass_fields__}  # type: ignore[attr-defined]
+        filtered = {k: v for k, v in payload.items() if k in known}
+        filtered["leakage_report"] = leakage
+        filtered["citations"] = tuple(payload.get("citations", ()))
+        filtered["coref_links"] = tuple(payload.get("coref_links", ()))
+        filtered["interception_counts"] = dict(payload.get("interception_counts", {}))
+        conflict = payload.get("conflict_adjudication")
+        filtered["conflict_adjudication"] = conflict if isinstance(conflict, dict) else None
+        return cls(**filtered)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +145,11 @@ class ClinicalQaReceipt:
             "leakage_report": self.leakage_report.to_dict(),
             "interception_counts": dict(self.interception_counts),
             "created_at": self.created_at,
+            "idempotency_key": self.idempotency_key,
+            "request_fingerprint": self.request_fingerprint,
+            "conflict_policy_version": self.conflict_policy_version,
+            "conflict_policy_digest": self.conflict_policy_digest,
+            "conflict_adjudication": self.conflict_adjudication,
         }
 
 

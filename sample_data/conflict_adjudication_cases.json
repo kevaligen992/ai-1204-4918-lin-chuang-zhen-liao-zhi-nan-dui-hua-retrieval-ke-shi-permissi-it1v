@@ -1,0 +1,42 @@
+{
+  "fixture_id": "conflict_dose_adjudication_cases_2026q4",
+  "description": "同一问诊单（consultation_id）下同病症多条款不同剂量口径的裁决与幂等重试案例；冲突条款来自 guideline_editions_corpus.json 中同时有效的 GL-CARD-AF-2025-V2 与 GL-CARD-AF-DOSE-2026-V1。",
+  "cases": [
+    {
+      "case_id": "CFL-AF-RIVAROXABAN-CRCL38",
+      "session_id": "DLG-CFL-AF-001",
+      "consultation_id": "FORM-ER-AF-20261206-0001",
+      "title": "急诊留观78岁房颤患者CrCl 38：利伐沙班15mg与20mg双口径冲突",
+      "doctor": {
+        "doctor_id": "DOC-CARD-102",
+        "department": "CARDIOLOGY",
+        "rank": "ATTENDING",
+        "granted_clearances": ["PUBLIC", "DEPT_INTERNAL"]
+      },
+      "query_timestamp": "2026-12-06T08:30:00Z",
+      "turns": [
+        {
+          "turn_id": 1,
+          "speaker": "doctor",
+          "text": "急诊留观患者78岁男性，非瓣膜性房颤，CrCl 38 mL/min，体重62kg，HAS-BLED 3分，目前正在使用利伐沙班。"
+        },
+        {
+          "turn_id": 2,
+          "speaker": "doctor",
+          "text": "同一病症检索到不同条款给出不同剂量口径：利伐沙班在CrCl 15-49 mL/min时到底是15mg qd还是20mg qd？请并列呈现冲突条款与逐字引文，按现行裁决规则给主推并写清取舍依据。"
+        }
+      ],
+      "expect": {
+        "conflict_detected": true,
+        "condition_key": "AF",
+        "drug_key": "rivaroxaban",
+        "stratum_key": "renal:crcl:15-49",
+        "selected_edition_id": "GL-CARD-AF-2025-V2",
+        "selected_section_tag": "1.2",
+        "opposing_edition_id": "GL-CARD-AF-DOSE-2026-V1",
+        "decision_code": "CONFLICT_RESOLVED_BY_AUTHORITY_TIER",
+        "idempotent_retry_ledger_rows": 1
+      }
+    }
+  ]
+}

@@ -7,6 +7,11 @@ import re
 import unicodedata
 
 from clinical_rag_guard.clinical_hybrid_search.contracts import RetrievedClauseHit
+from clinical_rag_guard.core.verbatim_quotes import (
+    build_clause_head_quote,
+    protected_intervals_from_dosage_tokens,
+    verify_quote_offsets,
+)
 from clinical_rag_guard.edition_revocation_hub.contracts import ActiveEditionSnapshot
 from clinical_rag_guard.evidence_cross_reranker.contracts import (
     CalibrationMetrics,
@@ -190,15 +195,28 @@ def verify_sentence_citation(
     citation: SentenceCitation,
     clause_raw_text: str,
     active_edition_ids: set[str],
+    *,
+    clause_char_start: int | None = None,
 ) -> bool:
-    """Confirm sentence citation verbatim excerpt and active non-revoked edition membership."""
+    """Confirm sentence citation verbatim excerpt and active non-revoked edition membership.
+
+    When ``clause_char_start`` is supplied the recorded edition-body offsets are
+    re-sliced against the clause raw text, so a truncated excerpt can never keep
+    the full clause span (offset drift / misalignment).
+    """
     if citation.edition_id not in active_edition_ids:
         return False
-    if not citation.quoted_excerpt or citation.quoted_excerpt not in clause_raw_text:
+    if not citation.quoted_excerpt or citation.char_end <= citation.char_start:
         return False
-    if citation.char_end <= citation.char_start:
-        return False
-    return True
+    if clause_char_start is not None:
+        return verify_quote_offsets(
+            quoted_excerpt=citation.quoted_excerpt,
+            char_start=citation.char_start,
+            char_end=citation.char_end,
+            clause_raw_text=clause_raw_text,
+            clause_char_start=clause_char_start,
+        )
+    return citation.quoted_excerpt in clause_raw_text
 
 
 def rerank_and_ground_answer(
@@ -305,25 +323,48 @@ def rerank_and_ground_answer(
     if not selected:
         selected = [best]
 
+    hit_by_clause = {hit.clause.clause_id: hit for hit in safe_hits}
     citations: list[SentenceCitation] = []
     answer_sentences: list[str] = []
     for idx, item in enumerate(selected, 1):
-        excerpt = item.raw_text.strip()
-        if len(excerpt) > 140:
-            excerpt = excerpt[:140]
-        sentence = f"[{idx}] 依据有效指南 {item.edition_id} 第{item.section_tag}条：{excerpt}"
+        source_hit = hit_by_clause.get(item.clause_id)
+        source_clause = source_hit.clause if source_hit is not None else None
+        protected_local = (
+            protected_intervals_from_dosage_tokens(source_clause.dosage_tokens, source_clause.char_start)
+            if source_clause is not None
+            else ()
+        )
+        # Build the excerpt as an exact raw slice with matching edition-body
+        # offsets; truncation snaps to boundaries and never shifts the span.
+        quote = build_clause_head_quote(
+            item.raw_text,
+            item.char_start,
+            max_chars=config.max_quote_chars,
+            protected_local=protected_local,
+        )
+        excerpt = quote.quoted_excerpt
+        truncation_marker = "…" if quote.truncated else ""
+        sentence = (
+            f"[{idx}] 依据有效指南 {item.edition_id} 第{item.section_tag}条"
+            f"（原文偏移[{quote.char_start},{quote.char_end})）：{excerpt}{truncation_marker}"
+        )
         citation = SentenceCitation(
             sentence_index=idx,
             sentence_text=sentence,
             clause_id=item.clause_id,
             edition_id=item.edition_id,
             section_tag=item.section_tag,
-            char_start=item.char_start,
-            char_end=item.char_end,
+            char_start=quote.char_start,
+            char_end=quote.char_end,
             quoted_excerpt=excerpt,
             verified=False,
         )
-        is_valid = verify_sentence_citation(citation, item.raw_text, active_set)
+        is_valid = verify_sentence_citation(
+            citation,
+            item.raw_text,
+            active_set,
+            clause_char_start=item.char_start,
+        )
         if is_valid:
             citations.append(
                 SentenceCitation(

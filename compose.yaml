@@ -12,6 +12,7 @@ services:
       CLINICAL_RAG_PORT: "8000"
       CLINICAL_RAG_DB: "/data/clinical_rag_guard.sqlite3"
       CLINICAL_RAG_POLICY: "/app/configs/clinical_rag_policy.json"
+      CLINICAL_RAG_CONFLICT_POLICY_DIR: "/data/conflict_policy"
       CLINICAL_RAG_SAMPLE_DIR: "/app/sample_data"
     volumes:
       - clinical_rag_data:/data

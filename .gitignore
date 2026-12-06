@@ -38,3 +38,5 @@ venv/
 target/
 *.o
 *.obj
+var/
+state/

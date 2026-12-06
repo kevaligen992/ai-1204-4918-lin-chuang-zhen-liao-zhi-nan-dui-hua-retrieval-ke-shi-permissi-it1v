@@ -41,8 +41,21 @@ class ClinicalRagLedgerService:
         snapshot: ActiveEditionSnapshot,
         answer_bundle: RerankedAnswerBundle,
         created_at: str | None = None,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+        conflict_report: Any | None = None,
     ) -> ClinicalQaReceipt:
-        """Compile, verify zero leakage, and persist a Q&A evidence receipt + interceptions in WAL."""
+        """Compile, verify zero leakage, and persist a Q&A receipt + interceptions in WAL.
+
+        When ``idempotency_key`` is supplied and a receipt already exists for it
+        (same consultation form retry), the persisted receipt is returned without
+        writing a second ledger row or duplicating audit events.
+        """
+        if idempotency_key:
+            existing = self.get_receipt_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return ClinicalQaReceipt.from_dict(existing)
+
         receipt, events = compile_clinical_qa_receipt(
             doctor=doctor,
             resolved_query=resolved_query,
@@ -51,8 +64,12 @@ class ClinicalRagLedgerService:
             answer_bundle=answer_bundle,
             policy=self._policy,
             created_at=created_at,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+            conflict_report=conflict_report,
         )
         payload_dict = receipt.to_dict()
+        conflict_json = json.dumps(receipt.conflict_adjudication, ensure_ascii=False) if receipt.conflict_adjudication else None
         with self._db.transaction() as conn:
             conn.execute(
                 """
@@ -60,13 +77,20 @@ class ClinicalRagLedgerService:
                     receipt_id, session_id, doctor_id, doctor_department, doctor_rank,
                     resolved_query, decision_status, calibrated_confidence,
                     acl_digest, edition_digest, zero_revoked_verified,
-                    zero_unauthorized_verified, citations_json, receipt_payload_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    zero_unauthorized_verified, citations_json, receipt_payload_json, created_at,
+                    idempotency_key, request_fingerprint, conflict_policy_version,
+                    conflict_policy_digest, conflict_adjudication_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(receipt_id) DO UPDATE SET
                     decision_status = excluded.decision_status,
                     calibrated_confidence = excluded.calibrated_confidence,
                     citations_json = excluded.citations_json,
-                    receipt_payload_json = excluded.receipt_payload_json
+                    receipt_payload_json = excluded.receipt_payload_json,
+                    idempotency_key = COALESCE(excluded.idempotency_key, qa_evidence_receipts.idempotency_key),
+                    request_fingerprint = COALESCE(excluded.request_fingerprint, qa_evidence_receipts.request_fingerprint),
+                    conflict_policy_version = excluded.conflict_policy_version,
+                    conflict_policy_digest = excluded.conflict_policy_digest,
+                    conflict_adjudication_json = excluded.conflict_adjudication_json
                 """,
                 (
                     receipt.receipt_id,
@@ -84,6 +108,11 @@ class ClinicalRagLedgerService:
                     json.dumps(list(receipt.citations), ensure_ascii=False),
                     json.dumps(payload_dict, ensure_ascii=False),
                     receipt.created_at,
+                    receipt.idempotency_key or None,
+                    receipt.request_fingerprint or None,
+                    receipt.conflict_policy_version or None,
+                    receipt.conflict_policy_digest or None,
+                    conflict_json,
                 ),
             )
             for evt in events:
@@ -106,6 +135,32 @@ class ClinicalRagLedgerService:
                     ),
                 )
         return receipt
+
+    def count_receipts(self) -> int:
+        """Return the total number of persisted Q&A evidence receipts."""
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM qa_evidence_receipts").fetchone()
+        return int(row["n"]) if row else 0
+
+    def count_receipts_by_idempotency_key(self, idempotency_key: str) -> int:
+        """Count ledger rows bound to one consultation form idempotency key."""
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM qa_evidence_receipts WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def get_receipt_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        """Fetch the single receipt persisted for a consultation form retry key."""
+        if not idempotency_key:
+            return None
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT receipt_payload_json FROM qa_evidence_receipts WHERE idempotency_key = ? LIMIT 1",
+                (idempotency_key,),
+            ).fetchone()
+        return json.loads(row["receipt_payload_json"]) if row else None
 
     def list_receipts(self, limit: int = 50) -> list[dict[str, Any]]:
         """Retrieve most recent persisted Q&A evidence receipts from SQLite WAL."""

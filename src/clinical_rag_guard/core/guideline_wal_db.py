@@ -86,6 +86,33 @@ CREATE TABLE IF NOT EXISTS audit_interception_events (
 );
 """
 
+#: Additive migrations for databases created by earlier snapshots.
+_RECEIPT_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("idempotency_key", "TEXT"),
+    ("request_fingerprint", "TEXT"),
+    ("conflict_policy_version", "TEXT"),
+    ("conflict_policy_digest", "TEXT"),
+    ("conflict_adjudication_json", "TEXT"),
+)
+
+
+def migrate_receipt_schema(conn: sqlite3.Connection) -> None:
+    """Add M8 idempotency/conflict columns and the partial unique idempotency index."""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(qa_evidence_receipts)").fetchall()}
+    for column, declared in _RECEIPT_ADDED_COLUMNS:
+        if column not in existing:
+            conn.execute(f"ALTER TABLE qa_evidence_receipts ADD COLUMN {column} {declared}")
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_qa_receipts_idempotency
+        ON qa_evidence_receipts (idempotency_key)
+        WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_qa_receipts_session ON qa_evidence_receipts (session_id)"
+    )
+
 
 def canonical_sha256(payload: Any) -> str:
     """Compute a deterministic SHA-256 hex digest for any JSON-serializable structure."""
@@ -181,6 +208,7 @@ def load_clinical_policy(policy_path: str | Path | None = None) -> dict[str, Any
             "ood_distance_threshold": 0.82,
             "min_lexical_grounding_ratio": 0.16,
             "max_citations_per_answer": 4,
+            "max_quote_chars": 160,
         },
         "ledger": {
             "require_zero_revoked_citations": True,
@@ -218,6 +246,7 @@ class GuidelineWalDb:
     def _init_schema(self) -> None:
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            migrate_receipt_schema(conn)
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

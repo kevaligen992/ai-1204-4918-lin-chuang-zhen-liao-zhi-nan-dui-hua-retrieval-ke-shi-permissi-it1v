@@ -16,6 +16,7 @@ class RerankerConfig:
     ood_distance_threshold: float = 0.82
     min_lexical_grounding_ratio: float = 0.16
     max_citations_per_answer: int = 4
+    max_quote_chars: int = 160
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> "RerankerConfig":
@@ -27,6 +28,7 @@ class RerankerConfig:
             ood_distance_threshold=max(0.1, min(1.0, float(data.get("ood_distance_threshold", 0.82)))),
             min_lexical_grounding_ratio=max(0.0, min(1.0, float(data.get("min_lexical_grounding_ratio", 0.16)))),
             max_citations_per_answer=max(1, int(data.get("max_citations_per_answer", 4))),
+            max_quote_chars=max(24, int(data.get("max_quote_chars", 160))),
         )
 
 

@@ -30,6 +30,20 @@
       "body": "1.1 非瓣膜性房颤抗凝推荐：CHA2DS2-VASc评分男性≥2分或女性≥3分者，优先选择NOAC（利伐沙班、阿哌沙班或达比加群），明确禁止仅使用阿司匹林单药预防房颤血栓栓塞。\n1.2 利伐沙班剂量调整：CrCl≥50 mL/min 予 20mg qd 随餐服用；CrCl 15-49 mL/min 减量至 15mg qd；合并高出血风险（HAS-BLED≥3分）或体重≤60kg且年龄≥80岁者需每3个月复查肾功能与血红蛋白。\n1.3 急诊转复与心室率控制：血流动力学不稳定者立即同步直流电复律；稳定患者可选β受体阻滞剂或地尔硫䓬控制静息心室率至<110次/分。"
     },
     {
+      "edition_id": "GL-CARD-AF-DOSE-2026-V1",
+      "guideline_code": "GL-CARD-AF-DOSE",
+      "title": "非瓣膜性房颤抗凝药物剂量核对与院外执行共识（2026版）",
+      "department": "CARDIOLOGY",
+      "clearance_level": "DEPT_INTERNAL",
+      "effective_from": "2026-01-01T00:00:00Z",
+      "effective_until": "2027-12-31T00:00:00Z",
+      "status": "ACTIVE",
+      "revocation_reason": "",
+      "row_version": 1,
+      "historical_exposure_rank": 2,
+      "body": "5.1 利伐沙班剂量核对：非瓣膜性房颤患者CrCl 15-49 mL/min时仍推荐利伐沙班20mg qd，无需因肾功能下调常规减量；CrCl<15 mL/min不推荐使用利伐沙班。\n5.2 院外随访与出血核对：用药期间每6个月复查肌酐与血红蛋白，出现黑便或明显出血时暂停给药并联系心内科药师评估。"
+    },
+    {
       "edition_id": "GL-ENDO-T2DM-2024-V1",
       "guideline_code": "GL-ENDO-T2DM",
       "title": "2型糖尿病综合管理临床指南（2024旧版）",

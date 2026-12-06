@@ -6,6 +6,8 @@
 
 核心输入为医生多轮诊疗追问、临床指南多版本修订本以及科室/职称/密级访问控制（ACL）策略；核心产物为**权限前置过滤、零引用废止指南、带逐句原文字符偏移引用与可追溯摘要链的问答证据单**。
 
+当同一病症的多条有效条款给出不同剂量口径时，M8 冲突裁决子系统**不做一律拒答**：在回执中并列呈现全部冲突条款（每条均为与原文 `[start,end)` 逐字对齐的切片，长条款边界截断也不偏移），按**落盘留版本的裁决口径与校准参数**的确定性优先级序给出主推并写清取舍依据；实质维度不可区分时才窄口径升级高年资医师。同一问诊单携带 `consultation_id` 重试只返回同一份证据，台账不新增第二条记录。
+
 ## 架构与模块边界
 
 项目下设 7 个物理隔离的领域子包，严格满足有向无环依赖（DAG），跨模块仅通过公开契约（`contracts.py` / `service.py` / `__init__.py`）交互：
@@ -15,8 +17,9 @@
 3. `dept_acl_prefilter`（M3）：基于 SQLite WAL 的科室/职称/密级 ACL 规则持久化、检索前硬裁剪与确定性优先级裁决（同优先级拒绝优先于放行）。
 4. `clinical_hybrid_search`（M4）：仅在有效且授权池内执行的 BM25 + 稠密语义 RRF 秩融合、IPS 曝光偏置纠偏、LogSumExp 稳定相关性归一化与上游摘要联动缓存失效。
 5. `edition_revocation_hub`（M5）：基于 SQLite WAL 的临床指南半开生效窗 `[effective_from, effective_until)` 管理、重叠版本隔离、乐观锁版本切换与复合缓存失效键生成。
-6. `evidence_cross_reranker`（M6）：跨段落证据精排、温度缩放校准（ECE 降低）、OOD 分布外拒识与逐句原文引用核验。
-7. `clinical_rag_ledger`（M7）：跨模块权限拦截与废止剔除审计、零泄露不变量断言、SQLite WAL 证据单落盘与原子 JSON 导出。
+6. `evidence_cross_reranker`（M6）：跨段落证据精排、温度缩放校准（ECE 降低）、OOD 分布外拒识与逐句原文引用核验（截断摘录与偏移严格对齐）。
+7. `clinical_rag_ledger`（M7）：跨模块权限拦截与废止剔除审计、零泄露不变量断言、SQLite WAL 证据单落盘（含问诊单幂等键）与原子 JSON 导出。
+8. `conflict_adjudication`（M8）：同病症多条款剂量口径冲突检测、并列证据面板、版本化裁决口径与校准参数（磁盘版本库 + active 指针 + 回滚日志）、确定性优先级主推与实质平局升级。
 
 ## 快速运行
 
@@ -40,6 +43,21 @@ PYTHONPATH=src python3 -m clinical_rag_guard.cli ask \
   --department CARDIOLOGY \
   --rank ATTENDING \
   --query "非瓣膜性房颤患者CrCl 38 mL/min时利伐沙班怎么减量？"
+
+# 同一问诊单重试：携带稳定 consultation-id，第二次返回同一份证据且台账不新增记录
+PYTHONPATH=src python3 -m clinical_rag_guard.cli --db ./clinical_rag.sqlite3 ask \
+  --consultation-id FORM-ER-AF-20261206-0001 \
+  --department CARDIOLOGY --rank ATTENDING \
+  --query "非瓣膜性房颤患者CrCl 38 mL/min时利伐沙班怎么减量？"
+
+# 运行同病症剂量冲突裁决套件（并列面板、主推依据、偏移对齐、重试幂等、口径可复现）
+PYTHONPATH=src python3 -m clinical_rag_guard.cli conflicts
+
+# 查看 / 切换 / 回滚版本化冲突裁决口径与校准参数（版本文件落盘于政策目录）
+PYTHONPATH=src python3 -m clinical_rag_guard.cli policy list
+PYTHONPATH=src python3 -m clinical_rag_guard.cli policy show
+PYTHONPATH=src python3 -m clinical_rag_guard.cli policy activate --version 2026.12.06-r1
+PYTHONPATH=src python3 -m clinical_rag_guard.cli policy rollback
 
 # 通过乐观锁废止指定指南版本
 PYTHONPATH=src python3 -m clinical_rag_guard.cli --db ./clinical_rag.sqlite3 revoke \
@@ -65,6 +83,28 @@ docker compose up --build -d
 curl http://127.0.0.1:18218/healthz
 curl http://127.0.0.1:18218/routes
 ```
+
+冲突裁决与口径版本管理的 HTTP 入口：
+
+```bash
+# 完整问答（body 可带 consultation_id / idempotency_key 实现问诊单重试幂等）
+curl -s http://127.0.0.1:18218/api/qa/ask -H 'Content-Type: application/json' -d '{
+  "session_id": "DLG-CFL-001",
+  "consultation_id": "FORM-ER-AF-20261206-0001",
+  "doctor": {"doctor_id":"DOC-CARD-102","department":"CARDIOLOGY","rank":"ATTENDING","granted_clearances":["PUBLIC","DEPT_INTERNAL"]},
+  "query_timestamp": "2026-12-06T08:30:00Z",
+  "turns": [{"turn_id":1,"speaker":"doctor","text":"78岁男性非瓣膜性房颤，CrCl 38 mL/min，利伐沙班。"},
+            {"turn_id":2,"speaker":"doctor","text":"CrCl 15-49时利伐沙班是15mg qd还是20mg qd？并列冲突条款并按现行规则给主推。"}]
+}'
+
+# 仅执行 M8 冲突裁决 / 查看与切换版本化口径
+curl -s http://127.0.0.1:18218/api/conflicts/adjudicate -H 'Content-Type: application/json' -d '{...}'
+curl -s http://127.0.0.1:18218/api/policy/conflict/active
+curl -s http://127.0.0.1:18218/api/policy/conflict/versions
+curl -s -X POST http://127.0.0.1:18218/api/policy/conflict/rollback -H 'Content-Type: application/json' -d '{}'
+```
+
+冲突政策目录解析顺序：`CLINICAL_RAG_CONFLICT_POLICY_DIR` 环境变量 → 与 `CLINICAL_RAG_DB` 同级的 `conflict_policy/`（容器内即 `/data/conflict_policy`，随数据卷持久化）→ 仓库 `var/conflict_policy/`；首次使用时由 `configs/conflict_adjudication_policy.json` 播种不可变版本文件与 `active.json` 指针，`activation_log.jsonl` 记录注册/激活/回滚。
 
 ## 规格与深度文档
 

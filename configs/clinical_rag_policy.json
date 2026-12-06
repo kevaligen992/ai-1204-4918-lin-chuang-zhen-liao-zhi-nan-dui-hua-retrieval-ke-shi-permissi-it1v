@@ -36,7 +36,8 @@
     "abstain_confidence_threshold": 0.56,
     "ood_distance_threshold": 0.82,
     "min_lexical_grounding_ratio": 0.16,
-    "max_citations_per_answer": 4
+    "max_citations_per_answer": 4,
+    "max_quote_chars": 160
   },
   "ledger": {
     "require_zero_revoked_citations": true,

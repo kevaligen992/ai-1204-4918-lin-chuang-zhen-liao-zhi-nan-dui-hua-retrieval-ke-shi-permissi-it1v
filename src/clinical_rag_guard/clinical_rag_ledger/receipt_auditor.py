@@ -107,6 +107,9 @@ def compile_clinical_qa_receipt(
     answer_bundle: RerankedAnswerBundle,
     policy: LedgerPolicyConfig,
     created_at: str | None = None,
+    idempotency_key: str | None = None,
+    request_fingerprint: str | None = None,
+    conflict_report: Any | None = None,
 ) -> tuple[ClinicalQaReceipt, tuple[InterceptionAuditEvent, ...]]:
     """Compile a fully traceable ClinicalQaReceipt and enforce zero-leakage invariants."""
     timestamp = created_at or utc_now_iso()
@@ -124,15 +127,24 @@ def compile_clinical_qa_receipt(
             f"Unauthorized ACL citation leak detected: {', '.join(leakage.unauthorized_violations)}"
         )
 
-    receipt_seed: dict[str, Any] = {
-        "session_id": resolved_query.session_id,
-        "doctor_id": doctor.doctor_id,
-        "query": resolved_query.rewritten_query,
-        "cache_key": search_response.cache_key,
-        "decision_status": answer_bundle.decision_status,
-        "created_at": timestamp,
-    }
-    receipt_id = f"RCP-{canonical_sha256(receipt_seed)[:16]}"
+    conflict_dict = conflict_report.to_dict() if conflict_report is not None and hasattr(conflict_report, "to_dict") else conflict_report
+    conflict_policy_version = str(getattr(conflict_report, "policy_version", "") or "")
+    conflict_policy_digest = str(getattr(conflict_report, "policy_digest", "") or "")
+
+    if idempotency_key:
+        # Stable receipt identity for a consultation form: retries resolve to the
+        # same receipt instead of minting a new timestamped row.
+        receipt_id = f"RCP-{canonical_sha256({'idempotency_key': idempotency_key})[:16]}"
+    else:
+        receipt_seed: dict[str, Any] = {
+            "session_id": resolved_query.session_id,
+            "doctor_id": doctor.doctor_id,
+            "query": resolved_query.rewritten_query,
+            "cache_key": search_response.cache_key,
+            "decision_status": answer_bundle.decision_status,
+            "created_at": timestamp,
+        }
+        receipt_id = f"RCP-{canonical_sha256(receipt_seed)[:16]}"
     events, counts = classify_interception_events(receipt_id, search_response, timestamp)
 
     receipt = ClinicalQaReceipt(
@@ -160,5 +172,10 @@ def compile_clinical_qa_receipt(
         leakage_report=leakage,
         interception_counts=counts,
         created_at=timestamp,
+        idempotency_key=idempotency_key or "",
+        request_fingerprint=request_fingerprint or "",
+        conflict_policy_version=conflict_policy_version,
+        conflict_policy_digest=conflict_policy_digest,
+        conflict_adjudication=conflict_dict if isinstance(conflict_dict, dict) else None,
     )
     return receipt, events
